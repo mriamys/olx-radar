@@ -17,9 +17,10 @@ def build_search_url(query: str, filters: Filters, *, offset: int = 0, limit: in
     params: dict[str, str | int] = {
         "offset": offset,
         "limit": limit,
-        "query": query,
         "sort_by": "created_at:desc",
     }
+    if query:
+        params["query"] = query
     if filters.price_from is not None:
         params["filter_float_price:from"] = filters.price_from
     if filters.price_to is not None:
@@ -33,6 +34,12 @@ def build_search_url(query: str, filters: Filters, *, offset: int = 0, limit: in
     if filters.owner_type is not None:
         # Не private_business: отвечает 200 и молча не фильтрует (S-05).
         params["owner_type"] = filters.owner_type.value
+    for key, value in filters.extra_params.items():
+        if isinstance(value, list):
+            for idx, item in enumerate(value):
+                params[f"{key}[{idx}]"] = item
+        else:
+            params[key] = value
 
     return f"{BASE_URL}?{urlencode(params)}"
 
@@ -49,7 +56,7 @@ def search_raw(
 
 
 def _has_constraints(filters: Filters) -> bool:
-    return any(
+    return bool(filters.extra_params) or any(
         value is not None
         for value in (
             filters.price_from,

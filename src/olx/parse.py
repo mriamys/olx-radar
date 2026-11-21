@@ -105,14 +105,32 @@ def matches_filters(listing: Listing, filters: Filters) -> bool:
     отношения не имеющими -- по «Квартира» за 9000-15000 грн так приезжали входные
     двери за 180 грн. Серверным фильтрам верить нельзя, сверяем сами.
     """
+    from olx import categories
+
     f = filters
-    if f.price_from is not None and (listing.price is None or listing.price < f.price_from):
-        return False
-    if f.price_to is not None and (listing.price is None or listing.price > f.price_to):
-        return False
+    filter_currency = f.extra_params.get("currency")
+    same_currency = (
+        not isinstance(filter_currency, str)
+        or not listing.currency
+        or listing.currency.upper() == filter_currency.upper()
+    )
+    if same_currency:
+        if f.price_from is not None and (listing.price is None or listing.price < f.price_from):
+            return False
+        if f.price_to is not None and (listing.price is None or listing.price > f.price_to):
+            return False
     if f.city_id is not None and listing.city_id != f.city_id:
         return False
-    if f.category_id is not None and listing.category_id != f.category_id:
+    if f.city_id is None and isinstance(f.extra_params.get("region_id"), str):
+        try:
+            wanted_region = int(f.extra_params["region_id"])
+        except ValueError:
+            wanted_region = None
+        if wanted_region is not None and listing.region_id != wanted_region:
+            return False
+    if f.category_id is not None and not categories.is_in_category(
+        listing.category_id, f.category_id
+    ):
         return False
     if f.state is not None and listing.state != f.state:
         return False

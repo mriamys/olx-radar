@@ -69,6 +69,9 @@ class Filters:
     category_id: int | None = None
     state: State | None = None
     owner_type: OwnerType | None = None
+    # Дополнительные параметры API OLX (например, из ссылки /addurl): region_id,
+    # currency, filter_enum_number_of_rooms_string и любые специфичные фильтры раздела.
+    extra_params: dict[str, str | list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -85,3 +88,15 @@ class Watch:
     created_at: datetime | None = None
     last_polled_at: datetime | None = None
     last_found_at: datetime | None = None
+    source_url: str | None = None
+
+    @property
+    def display_label(self) -> str:
+        """Человекочитаемое имя запроса: текст поиска или раздел, если искали по ссылке без слов."""
+        if self.query.strip():
+            return self.query.strip()
+        if self.filters.category_id is not None:
+            from olx import categories
+
+            return categories.label(self.filters.category_id)
+        return "Поиск по ссылке OLX"

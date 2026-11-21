@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State as FSMState
 from aiogram.fsm.state import StatesGroup
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -22,7 +23,7 @@ from aiogram.types import (
 )
 from loguru import logger
 
-from olx import api, categories, geo, storage, texts, wizard
+from olx import api, categories, geo, storage, texts, url_parser, wizard
 from olx.config import settings
 from olx.errors import SchemaError
 from olx.models import Filters, NotifyMode, OwnerType, PollMode, State, Watch
@@ -42,6 +43,11 @@ class Add(StatesGroup):
     stop_words = FSMState()
     poll_mode = FSMState()
     notify_mode = FSMState()
+
+
+class AddUrl(StatesGroup):
+    url = FSMState()
+    confirm = FSMState()
 
 
 def _kb(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -159,13 +165,14 @@ async def cmd_resume(message: Message) -> None:
     parts = []
     if resumed:
         parts.append(
-            "Возобновлены:\n" + "\n".join(f"• #{w.id} — {html.escape(w.query)}" for w in resumed)
+            "Возобновлены:\n"
+            + "\n".join(f"• #{w.id} — {html.escape(w.display_label)}" for w in resumed)
         )
     if broken:
         parts.append(
             "⚠️ Не включил — OLX всё ещё отдаёт форму, которую разбор не понимает "
             "(похоже, из-за этого их и остановило):\n"
-            + "\n".join(f"• #{w.id} — {html.escape(w.query)}" for w in broken)
+            + "\n".join(f"• #{w.id} — {html.escape(w.display_label)}" for w in broken)
             + "\n\nВключить принудительно: /edit → «Пауза / возобновить» у нужного запроса."
         )
     await message.answer("\n\n".join(parts))
@@ -179,8 +186,129 @@ async def cmd_add(message: Message, state: FSMContext) -> None:
         message,
         state,
         "Запрос",
-        "Что ищем? Напишите поисковую фразу так, как вводили бы её на OLX.",
+        "Что ищем? Напишите поисковую фразу так, как вводили бы её на OLX "
+        "(или вставьте готовую ссылку с olx.ua).",
     )
+
+
+@router.message(Command("addurl"))
+async def cmd_addurl(message: Message, state: FSMContext) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        await _handle_olx_url(message, state, parts[1].strip())
+        return
+    await state.set_state(AddUrl.url)
+    await message.answer(
+        "Пришлите готовую ссылку на поиск или категорию с <b>olx.ua</b>.\n\n"
+        "Настройте нужные фильтры на сайте OLX (раздел, город, цена, состояние, "
+        "параметры товара), скопируйте ссылку из браузера и отправьте сюда.\n\n"
+        "Отмена: /cancel"
+    )
+
+
+@router.message(AddUrl.url)
+async def addurl_receive(message: Message, state: FSMContext) -> None:
+    await _handle_olx_url(message, state, (message.text or "").strip())
+
+
+async def _handle_olx_url(message: Message, state: FSMContext, raw_url: str) -> None:
+    await message.answer("Разбираю ссылку и проверяю выдачу на OLX…")
+    try:
+        parsed = await asyncio.to_thread(url_parser.resolve_olx_url, raw_url)
+    except ValueError as e:
+        await state.set_state(AddUrl.url)
+        await message.answer(f"{e}\n\nПопробуйте ещё раз или /cancel.")
+        return
+    except Exception as e:
+        logger.warning("Не удалось разобрать ссылку OLX {}: {}", raw_url, e)
+        await state.clear()
+        await message.answer(
+            "Не смог открыть или разобрать эту ссылку на OLX. "
+            "Проверьте, что она ведёт на страницу поиска, и попробуйте /addurl ещё раз."
+        )
+        return
+
+    try:
+        raw = await asyncio.to_thread(api.search_raw, parsed.query, parsed.filters)
+        found_count = len(raw.get("data", []))
+    except Exception as e:
+        logger.warning("Пробный запрос по ссылке не удался: {}", e)
+        await state.clear()
+        await message.answer("OLX не ответил на проверочный запрос. Попробуйте /addurl позже.")
+        return
+
+    f = parsed.filters
+    await state.update_data(
+        query=parsed.query,
+        price_from=f.price_from,
+        price_to=f.price_to,
+        city_id=f.city_id,
+        category_id=f.category_id,
+        state=f.state.value if f.state else None,
+        owner_type=f.owner_type.value if f.owner_type else None,
+        extra_params=f.extra_params,
+        source_url=parsed.url,
+    )
+    await state.set_state(AddUrl.confirm)
+    await message.answer(
+        texts.url_preview(parsed.query, f, parsed.url, found_on_page=found_count),
+        reply_markup=_kb(
+            [
+                [("🚀 Запустить (⚡ быстрый · 🆕 новые)", "urlgo:fast")],
+                [("⚙️ Настроить стоп-слова и режим", "urlgo:custom")],
+                [("❌ Отмена", "urlgo:cancel")],
+            ]
+        ),
+    )
+
+
+def _filters_from_state(data: dict[str, Any]) -> Filters:
+    return Filters(
+        price_from=data.get("price_from"),
+        price_to=data.get("price_to"),
+        city_id=data.get("city_id"),
+        category_id=data.get("category_id"),
+        state=State(data["state"]) if data.get("state") else None,
+        owner_type=OwnerType(data["owner_type"]) if data.get("owner_type") else None,
+        extra_params=dict(data.get("extra_params") or {}),
+    )
+
+
+@router.callback_query(AddUrl.confirm, F.data.startswith("urlgo:"))
+async def addurl_confirm(call: CallbackQuery, state: FSMContext) -> None:
+    action = call.data.split(":", 1)[1]
+    if action == "cancel":
+        await state.clear()
+        await call.message.edit_text("Отменил.")
+        await call.answer()
+        return
+
+    if action == "custom":
+        await state.set_state(Add.stop_words)
+        await call.message.edit_text("Хорошо, настроим дополнительно.")
+        await call.message.answer(
+            "Стоп-слова через запятую — объявления с ними в заголовке отсеются.\n"
+            "Например: <code>на запчасти, не включается, icloud</code>\n"
+            "Или <code>-</code>, если не нужно."
+        )
+        await call.answer()
+        return
+
+    data = await state.get_data()
+    await state.clear()
+    filters = _filters_from_state(data)
+    watch = storage.add_watch(
+        data["query"],
+        filters,
+        PollMode.FAST,
+        NotifyMode.NEW,
+        source_url=data.get("source_url"),
+    )
+    await call.message.edit_text("Готово.")
+    await call.message.answer(
+        "Запрос по ссылке сохранён и уже в очереди опроса:\n\n" + _fmt_watch(watch)
+    )
+    await call.answer()
 
 
 async def _preview(message: Message, state: FSMContext, filters: Filters) -> list[dict] | None:
@@ -208,8 +336,13 @@ def _prices_by_category(raw_items: list[dict]) -> list[tuple[int | None, int]]:
 
 @router.message(Add.query)
 async def add_query(message: Message, state: FSMContext) -> None:
+    raw_text = (message.text or "").strip()
+    if url_parser.is_olx_url(raw_text):
+        await _handle_olx_url(message, state, raw_text)
+        return
+
     try:
-        query = wizard.validate_query(message.text or "")
+        query = wizard.validate_query(raw_text)
     except ValueError as e:
         await message.answer(str(e))
         return
@@ -489,16 +622,13 @@ async def add_notify_mode(call: CallbackQuery, state: FSMContext) -> None:
     notify_mode = call.data.split(":", 1)[1]
     await state.clear()
 
-    filters = Filters(
-        price_from=data.get("price_from"),
-        price_to=data.get("price_to"),
-        city_id=data.get("city_id"),
-        category_id=data.get("category_id"),
-        state=State(data["state"]) if data.get("state") else None,
-        owner_type=OwnerType(data["owner_type"]) if data.get("owner_type") else None,
-    )
+    filters = _filters_from_state(data)
     watch = storage.add_watch(
-        data["query"], filters, PollMode(data.get("poll_mode", "fast")), NotifyMode(notify_mode)
+        data["query"],
+        filters,
+        PollMode(data.get("poll_mode", "fast")),
+        NotifyMode(notify_mode),
+        source_url=data.get("source_url"),
     )
     if data.get("stop_words"):
         storage.update_watch(watch.id, stop_words=data["stop_words"])
@@ -524,7 +654,7 @@ def _watch_picker(action: str) -> InlineKeyboardMarkup | None:
     watches = storage.list_watches(enabled_only=False)
     if not watches:
         return None
-    return _kb([[(f"#{w.id} — {w.query[:32]}", f"{action}:{w.id}")] for w in watches])
+    return _kb([[(f"#{w.id} — {w.display_label[:32]}", f"{action}:{w.id}")] for w in watches])
 
 
 @router.message(Command("del"))
@@ -667,7 +797,7 @@ async def edit_stop_words_typed(message: Message, state: FSMContext) -> None:
 @router.message(Command("export"))
 async def cmd_export(message: Message) -> None:
     watches = storage.list_watches(enabled_only=False)
-    rows = [[(f"#{w.id} — {w.query[:32]}", f"exp:{w.id}")] for w in watches]
+    rows = [[(f"#{w.id} — {w.display_label[:32]}", f"exp:{w.id}")] for w in watches]
     rows.append([("Все объявления", "exp:all")])
     await message.answer("Что выгружаем?", reply_markup=_kb(rows))
 
@@ -703,9 +833,28 @@ def build_dispatcher() -> Dispatcher:
     return dp
 
 
+_BOT_COMMANDS = [
+    BotCommand(command="addurl", description="Добавить поиск по ссылке с OLX"),
+    BotCommand(command="add", description="Добавить поиск по ключевому слову"),
+    BotCommand(command="list", description="Показать все запросы"),
+    BotCommand(command="edit", description="Изменить цену, стоп-слова, режим"),
+    BotCommand(command="del", description="Удалить запрос"),
+    BotCommand(command="status", description="Состояние монитора"),
+    BotCommand(command="pause", description="Приостановить опрос"),
+    BotCommand(command="resume", description="Возобновить опрос"),
+    BotCommand(command="export", description="Выгрузить находки в CSV/JSON"),
+    BotCommand(command="cancel", description="Отменить текущий диалог"),
+    BotCommand(command="help", description="Справка"),
+]
+
+
 async def run_bot() -> None:
     bot = Bot(
         settings.telegram_bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    try:
+        await bot.set_my_commands(_BOT_COMMANDS)
+    except Exception as e:
+        logger.warning("Не удалось обновить меню команд Telegram: {}", e)
     await build_dispatcher().start_polling(bot)

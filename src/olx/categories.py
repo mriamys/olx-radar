@@ -52,6 +52,30 @@ def label(category_id: int) -> str:
     return " › ".join(parts[-2:]) if len(parts) > 1 else parts[0]
 
 
+def is_in_category(listing_category_id: int | None, filter_category_id: int) -> bool:
+    """True, если категория объявления совпадает с фильтром или лежит внутри него.
+
+    При поиске по родительскому разделу (например, «Електроніка» = 37) объявления
+    приходят с id конечной подкатегории (например, «Смартфони» = 85).
+    """
+    if listing_category_id is None:
+        return False
+    if listing_category_id == filter_category_id:
+        return True
+    tree = _tree()
+    current = tree.get(listing_category_id)
+    for _ in range(10):
+        if current is None:
+            return False
+        parent = current.get("parentId")
+        if not parent:
+            return False
+        if parent == filter_category_id:
+            return True
+        current = tree.get(parent)
+    return False
+
+
 def children(category_id: int | None) -> list[dict]:
     tree = _tree()
     if category_id is None:

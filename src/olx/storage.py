@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS watches (
     category_id     INTEGER,
     state           TEXT,
     owner_type      TEXT,
+    extra_params    TEXT    NOT NULL DEFAULT '{}',
+    source_url      TEXT,
     -- stop_words: JSON-массив; отдельная таблица избыточна при 1-5 запросах
     stop_words      TEXT    NOT NULL DEFAULT '[]',
     poll_mode       TEXT    NOT NULL DEFAULT 'fast',
@@ -85,6 +87,15 @@ CREATE TABLE IF NOT EXISTS watch_seen (
 _db_path: Path | None = None
 
 
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Добавляет новые колонки в существующую БД без потери данных."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(watches)").fetchall()}
+    if "extra_params" not in cols:
+        conn.execute("ALTER TABLE watches ADD COLUMN extra_params TEXT NOT NULL DEFAULT '{}'")
+    if "source_url" not in cols:
+        conn.execute("ALTER TABLE watches ADD COLUMN source_url TEXT")
+
+
 def init_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     global _db_path
@@ -92,6 +103,7 @@ def init_db(path: Path) -> None:
     conn = sqlite3.connect(path)
     try:
         conn.executescript(_SCHEMA)
+        _migrate_schema(conn)
         conn.commit()
     finally:
         conn.close()
@@ -126,6 +138,7 @@ def _opt_datetime(value: str | None) -> datetime | None:
 
 
 def _row_to_watch(row: sqlite3.Row) -> Watch:
+    extra_raw = row["extra_params"] if "extra_params" in row.keys() else "{}"
     filters = Filters(
         price_from=row["price_from"],
         price_to=row["price_to"],
@@ -133,6 +146,7 @@ def _row_to_watch(row: sqlite3.Row) -> Watch:
         category_id=row["category_id"],
         state=State(row["state"]) if row["state"] else None,
         owner_type=OwnerType(row["owner_type"]) if row["owner_type"] else None,
+        extra_params=json.loads(extra_raw or "{}"),
     )
     return Watch(
         id=row["id"],
@@ -145,10 +159,18 @@ def _row_to_watch(row: sqlite3.Row) -> Watch:
         created_at=datetime.fromisoformat(row["created_at"]),
         last_polled_at=_opt_datetime(row["last_polled_at"]),
         last_found_at=_opt_datetime(row["last_found_at"]),
+        source_url=row["source_url"] if "source_url" in row.keys() else None,
     )
 
 
-def add_watch(query: str, filters: Filters, poll_mode: PollMode, notify_mode: NotifyMode) -> Watch:
+def add_watch(
+    query: str,
+    filters: Filters,
+    poll_mode: PollMode,
+    notify_mode: NotifyMode,
+    *,
+    source_url: str | None = None,
+) -> Watch:
     # stop_words и city_name сюда намеренно не входят: Filters их не несёт (контракты,
     # раздел Watch), а city_name сейчас некому заполнить -- город известен только по
     # id (S-05, открытый вопрос 1). Оба дополняются позже через update_watch().
@@ -156,8 +178,9 @@ def add_watch(query: str, filters: Filters, poll_mode: PollMode, notify_mode: No
         cur = conn.execute(
             """
             INSERT INTO watches (query, price_from, price_to, city_id, category_id, state,
-                                  owner_type, poll_mode, notify_mode, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  owner_type, extra_params, source_url, poll_mode, notify_mode,
+                                  created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 query,
@@ -167,6 +190,8 @@ def add_watch(query: str, filters: Filters, poll_mode: PollMode, notify_mode: No
                 filters.category_id,
                 filters.state.value if filters.state else None,
                 filters.owner_type.value if filters.owner_type else None,
+                json.dumps(filters.extra_params, ensure_ascii=False),
+                source_url,
                 poll_mode.value,
                 notify_mode.value,
                 datetime.now(UTC).isoformat(),
@@ -197,14 +222,15 @@ def delete_watch(watch_id: int) -> None:
 # **fields идёт из вызывающего кода (бот), доверять именам ключей напрямую нельзя.
 _WATCH_COLUMNS = {
     "query", "price_from", "price_to", "city_id", "city_name", "category_id", "state", "owner_type",
-    "stop_words", "poll_mode", "notify_mode", "enabled", "last_polled_at", "last_found_at",
+    "extra_params", "source_url", "stop_words", "poll_mode", "notify_mode", "enabled",
+    "last_polled_at", "last_found_at",
 }
 
 
 def _serialize_watch_field(name: str, value: Any) -> Any:
     if value is None:
         return None
-    if name == "stop_words":
+    if name in {"stop_words", "extra_params"}:
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, Enum):
         return value.value
