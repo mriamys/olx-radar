@@ -106,18 +106,19 @@ async def test_send_alert_delivers():
     await notify.send_alert("[ТЕСТ T-10] send_alert — проверка канала, реальных находок нет")
 
 
-def test_caption_keeps_cyrillic_and_marks_pushup():
+def test_caption_keeps_cyrillic_and_starts_with_title():
     listing = _listing(price=None)
     caption = notify._caption(listing, _watch(), reason="pushup")
-    assert "Айфон" in caption
-    assert "Переподнято" in caption
+    assert caption.startswith("<b>[ТЕСТ T-10] Айфон")
+    assert "запрос «" not in caption
     assert "Договорная" in caption
 
 
-def test_caption_marks_new():
+def test_caption_formats_price_without_query_header():
     listing = _listing()
     caption = notify._caption(listing, _watch(), reason="new")
-    assert "Новое" in caption
+    assert "Новое" not in caption
+    assert "запрос «" not in caption
     assert "15 100 UAH" in caption
 
 
@@ -172,13 +173,12 @@ def test_when_lines_pushup_shows_pushup_moment():
     assert any("поднято" in ln and "1 ч назад" in ln for ln in lines)
 
 
-def test_caption_pushup_marks_and_explains_old_date():
+def test_caption_pushup_explains_old_date():
     lst = _listing(
         created_at=datetime.now(UTC) - timedelta(days=130),
         pushed_at=datetime.now(UTC) - timedelta(hours=3),
     )
     caption = notify._caption(lst, _watch(), reason="pushup")
-    assert "Переподнято" in caption
     assert "опубликовано" in caption
     assert "поднято" in caption
 

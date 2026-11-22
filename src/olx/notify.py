@@ -124,18 +124,12 @@ def _when_lines(
 
 
 def _caption(listing: Listing, watch: Watch, *, reason: Literal["new", "pushup"]) -> str:
-    # title/city/query/description приходят с OLX или введены владельцем в боте --
+    # title/city/description приходят с OLX --
     # не наша разметка, экранируем перед вставкой в текст с parse_mode=HTML.
     title = html.escape(listing.title)
     city = html.escape(listing.city_name)
-    query = html.escape(watch.display_label)
-    # Один и тот же listing может прийти по нескольким watch (дедуп в contracts.md
-    # намеренно попарный) -- без имени запроса непонятно, почему пришла карточка.
-    mark = {"new": "🆕 Новое", "pushup": "🔄 Переподнято"}[reason]
 
     body = [
-        f"{mark} · запрос «{query}»",
-        "",
         f"<b>{title}</b>",
         "",
         f"💰 {_price_line(listing)}",
